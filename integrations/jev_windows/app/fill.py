@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""把选中的候选填进聊天输入框：写剪贴板 → 点输入框 → Ctrl+V。绝不发回车、绝不点发送。"""
+"""把选中的候选填进聊天输入框：写剪贴板 → 点输入框 → Ctrl+V。
+
+fill() 绝不发回车、绝不点发送；只有设置里显式打开「全自动发送」时，调用方才额外调 send()。
+"""
 import ctypes
 import ctypes.wintypes as w
 import time
@@ -115,6 +118,17 @@ def fill(hwnd, area, text, app=profiles.WECHAT):
     time.sleep(0.05)
     u32.SetCursorPos(old.x, old.y)
     time.sleep(0.05)
+    # 点完输入框到粘贴之间，窗口偶尔会被别的窗口抢走焦点（自动发送时尤其明显）。
+    # 这时重新点一次输入框就行——这一阶段还没写剪贴板，重试不会重复粘贴。
+    for _ in range(3):
+        if u32.GetForegroundWindow() == hwnd:
+            break
+        time.sleep(0.15)
+        u32.SetCursorPos(cx, cy)
+        time.sleep(0.05)
+        u32.mouse_event(0x2, 0, 0, 0, 0)  # 左键按下
+        u32.mouse_event(0x4, 0, 0, 0, 0)  # 抬起
+        u32.SetCursorPos(old.x, old.y)
     if u32.GetForegroundWindow() != hwnd:
         raise RuntimeError(f"填入前{name}失去焦点，已取消")
     set_clipboard(text)
@@ -129,4 +143,17 @@ def fill(hwnd, area, text, app=profiles.WECHAT):
     u32.keybd_event(0x56, 0, 0, 0)  # V
     u32.keybd_event(0x56, 0, 2, 0)
     u32.keybd_event(0x11, 0, 2, 0)
-    # 到此为止。发不发、改不改，人来。
+    # 到此为止。发不发、改不改，人来（要自动发送走 send()，在设置里单独开）。
+
+
+def send(hwnd):
+    """按一次回车，把输入框里的内容发出去。只给「全自动发送」开关用。
+
+    调用前必须已经 fill() 过，并且调用方要重新确认窗口和会话没变。
+    微信用哪个键发送是可配置的（Enter 或 Ctrl+Enter）；这里固定发 Enter：
+    如果用户设的是 Ctrl+Enter，回车只会在输入框里换行、消息不会飞出去——失败方向是安全的。
+    """
+    if u32.GetForegroundWindow() != hwnd:
+        raise RuntimeError("目标窗口不在前台，已取消发送")
+    u32.keybd_event(0x0D, 0, 0, 0)  # VK_RETURN 按下
+    u32.keybd_event(0x0D, 0, 2, 0)  # 抬起

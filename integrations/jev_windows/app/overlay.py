@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """浅色置顶回复助手：回复建议和独立设置页。发送始终由用户在微信确认。"""
+import os
 import threading
 from datetime import datetime
 from math import isfinite
@@ -8,7 +9,8 @@ from types import SimpleNamespace
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFrame, QHBoxLayout, QPlainTextEdit, QSizeGrip, QSizePolicy, QStackedWidget,
+    QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QMessageBox, QPlainTextEdit, QSizeGrip,
+    QSizePolicy, QStackedWidget,
     QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
@@ -156,7 +158,8 @@ class _ReplyCard(_Surface):
 class Overlay:
     def __init__(self, on_fill, on_toggle_capture=None, on_target_change=None, result_of=None,
                  on_toggle_debug=None, on_manual_analyze=None, on_details=None, on_rewrite=None,
-                 on_settings_saved=None, on_explain=None):
+                 on_settings_saved=None, on_explain=None, on_polish=None, on_compose=None,
+                 on_transfer=None, on_send_file=None):
         """result_of(会话名) → 那个会话上次的结果或 None；切着看别的会话时用它把旧结果放回来。
         on_target_change(会话名, 人名) → 用户在群里挑了回复对象。
         on_toggle_debug(开不开) → 开关调试视图那个独立窗口。"""
@@ -172,6 +175,10 @@ class Overlay:
         self.on_rewrite = on_rewrite
         self.on_settings_saved = on_settings_saved
         self.on_explain = on_explain
+        self.on_polish = on_polish  # (text) -> 润色后的文本；阻塞调用，由对话框放后台线程跑
+        self.on_compose = on_compose  # (text) -> {"persona","style"}；同上
+        self.on_transfer = on_transfer  # (path, **opts) -> 结果字典；异常即失败
+        self.on_send_file = on_send_file  # 同上，但会真的发到微信
         self.result_of = result_of
         self.cands = []
         self._trend_window = None
@@ -189,7 +196,7 @@ class Overlay:
         self._shown = ""  # 界面上正在看的会话（浏览时和上面不一样）
         self.win = _MainWindow(self._relayout)
         self.win.setObjectName("assistantWindow")
-        self.win.setWindowTitle("狗头军师 Jev Chat · Windows")
+        self.win.setWindowTitle("倍他么棒儿 · Windows")
         self.win.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.win.setStyleSheet(
             "QWidget#assistantWindow { background: #f5f7f6; border: 1px solid #dce3de; border-radius: 14px; }"
@@ -203,11 +210,11 @@ class Overlay:
         title = QHBoxLayout(header)
         title.setContentsMargins(18, 12, 10, 10)
         title.setSpacing(8)
-        name = _label("军师", 20, "#233c2f", True)
-        name.setFixedWidth(52)
+        name = _label("倍他么棒儿", 15, "#233c2f", True)
+        name.setFixedWidth(108)
         name.setAttribute(Qt.WA_TransparentForMouseEvents)
         title.addWidget(name)
-        self.subtitle = _label("狗头军师 Jev Chat", 12, _MUTED)
+        self.subtitle = _label("", 12, _MUTED)
         self.subtitle.setAttribute(Qt.WA_TransparentForMouseEvents)
         title.addWidget(self.subtitle, 1)
         self.captureSwitch = SwitchButton(header)
@@ -251,7 +258,8 @@ class Overlay:
         self._build_settings()
         footer = QHBoxLayout()
         footer.setContentsMargins(20, 9, 8, 8)
-        footer.addWidget(_label(f"仅填入输入框 · 发送由你确认 · v{VERSION}", 11, _MUTED), 1)
+        self.footerNote = _label(f"仅填入输入框 · 发送由你确认 · v{VERSION}", 11, _MUTED)
+        footer.addWidget(self.footerNote, 1)
         grip = QSizeGrip(self.win)
         grip.setFixedSize(16, 16)
         footer.addWidget(grip, 0, Qt.AlignBottom)
@@ -264,6 +272,22 @@ class Overlay:
         self.set_status("等待新消息" if settings.has_key() else "需要配置模型",
                         "idle" if settings.has_key() else "warning")
         self.win.show()
+        self._place_on_screen()  # 布局定下来之后按真实尺寸再放一次：构造时 width() 还没定，
+                                 # 直接 move 会把窗口推到屏幕右边缘外面（实测只剩一条边可见）
+
+    def _place_on_screen(self):
+        """把整窗夹进主屏可用区域，别让标题栏翻到屏幕外。"""
+        screen = self.app.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        frame = self.win.frameGeometry()
+        if frame.width() <= 0 or frame.height() <= 0:
+            return
+        x = min(max(frame.left(), area.left() + 8), max(area.left() + 8, area.right() - frame.width() - 8))
+        y = min(max(frame.top(), area.top() + 8), max(area.top() + 8, area.bottom() - frame.height() - 8))
+        if (x, y) != (frame.left(), frame.top()):
+            self.win.move(x, y)
 
     def _scroll_page(self):
         scroll = ScrollArea()
@@ -309,7 +333,7 @@ class Overlay:
     def _build_home(self):
         self.home, body = self._scroll_page()
         heading = QHBoxLayout()
-        heading.addWidget(_label("狗头军师", 23, "#24382d", True), 1)
+        heading.addWidget(_label("倍他么棒儿", 23, "#24382d", True), 1)
         self.updated = _label("", 11, _MUTED)
         self.updated.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         heading.addWidget(self.updated)
@@ -432,6 +456,11 @@ class Overlay:
         actions.addWidget(self.rewriteButton)
         body.addLayout(actions)
 
+        self.polishButton = PushButton("润色我写的")
+        self.polishButton.setToolTip("改自己打的草稿：只修错别字和病句，不改口吻")
+        self.polishButton.clicked.connect(self.open_polish)
+        body.addWidget(self.polishButton)
+
         self.historyButton = PushButton(FIF.HISTORY, "聊天记录")
         self.historyButton.clicked.connect(self._toggle_history)
         self.historyButton.setAccessibleName("展开或收起聊天记录")
@@ -493,6 +522,30 @@ class Overlay:
         self.styleEdit.setAccessibleName("说话风格")
         style_label.setBuddy(self.styleEdit)
         box.addWidget(self.styleEdit)
+        persona_row = QHBoxLayout()
+        persona_label = _label("人格设定（可选，效果比说话风格强）", 13)
+        persona_row.addWidget(persona_label, 1)
+        self.composeButton = PushButton("帮我写")
+        self.composeButton.setToolTip("用大白话描述自己，自动生成能直接用的「人格设定」和「说话风格」")
+        self.composeButton.clicked.connect(self.open_persona_writer)
+        persona_row.addWidget(self.composeButton)
+        box.addLayout(persona_row)
+        self.personaEdit = PlainTextEdit()
+        self.personaEdit.setPlaceholderText(
+            "我是谁：例如「嘴笨但真诚的理工男，不哄不评判，只说自己在忙什么、下次怎么做」")
+        self.personaEdit.setAccessibleName("人格设定")
+        self.personaEdit.setFixedHeight(74)
+        persona_label.setBuddy(self.personaEdit)
+        box.addWidget(self.personaEdit)
+        self.samplesEdit = PlainTextEdit()
+        self.samplesEdit.setPlaceholderText(
+            "示例原话，一行一句：她喊累的时候：那你先躺会儿 剩下的我来")
+        self.samplesEdit.setAccessibleName("示例原话")
+        self.samplesEdit.setFixedHeight(60)
+        box.addWidget(self.samplesEdit)
+        box.addWidget(self._hint(
+            "写进系统提示词，优先级高于「说话风格」。写具体行为和人设，抽象形容词（温柔、体贴）几乎不起作用。"
+            "「示例原话」最有辨识度：模型会照着这些句子学语气。"))
         box.addWidget(self._hint("候选本来就照着你最近发的消息模仿；这里可以再补一句你自己的口吻。"))
         context_label = _label("参考上下文", 13)
         box.addWidget(context_label)
@@ -523,6 +576,20 @@ class Overlay:
         auto_row.addWidget(self.autoSwitch)
         box.addLayout(auto_row)
         box.addWidget(self._hint("默认关闭；打开后仍需人工核对 OCR 原文和说话人。"))
+        send_row = QHBoxLayout()
+        send_row.addWidget(_label("全自动发送（不给你确认机会）", 13), 1)
+        self.sendSwitch = SwitchButton()
+        self.sendSwitch.setOnText("开")
+        self.sendSwitch.setOffText("关")
+        self.sendSwitch.setAccessibleName("全自动发送")
+        self.sendSwitch.setToolTip("分析完成后自动把首选候选填进输入框并回车发送")
+        send_row.addWidget(self.sendSwitch)
+        box.addLayout(send_row)
+        box.addWidget(self._hint(
+            "默认关闭。打开后：分析完成即自动填入并发送首选候选，不弹确认。"
+            "仍会逐条校验会话未切换、窗口未变化、同一会话 45 秒内只发一次；"
+            "发送内容记在左侧聊天记录里可回看。发错了没法撤回。"
+        ))
         update_row = QHBoxLayout()
         update_row.addWidget(_label("启动时检查更新", 13), 1)
         self.updateSwitch = SwitchButton()
@@ -588,6 +655,12 @@ class Overlay:
         self.strategyModelEdit.setPlaceholderText("DeepSeek 策略模型，例如 deepseek-flash")
         self.strategyModelEdit.setAccessibleName("DeepSeek 策略模型")
         box.addWidget(self.strategyModelEdit)
+        self.strategyBaseEdit = LineEdit()
+        self.strategyBaseEdit.setPlaceholderText("留空 = DeepSeek 官网；自定义填 http://主机:端口/v1")
+        self.strategyBaseEdit.setAccessibleName("策略判断 Base URL")
+        box.addWidget(self.strategyBaseEdit)
+        self.strategyProviderBox.currentIndexChanged.connect(
+            lambda index: self.strategyBaseEdit.setVisible(index == 1))
         self.strategyKeyEdit = PasswordLineEdit()
         self.strategyKeyEdit.setPlaceholderText("DeepSeek 策略密钥；若回复也用 DeepSeek，可复用回复密钥")
         self.strategyKeyEdit.setAccessibleName("DeepSeek 策略密钥")
@@ -615,6 +688,84 @@ class Overlay:
             "关：秒回，够用。开：模型先想再写，更斟酌但慢好几倍、贵一些。"
             "只有 " + " / ".join(providers.THINKING) + " 认这个开关。"
         ))
+        kb_row = QHBoxLayout()
+        kb_row.addWidget(_label("起草时参考资料库", 13), 1)
+        self.kbSwitch = SwitchButton()
+        self.kbSwitch.setOnText("开")
+        self.kbSwitch.setOffText("关")
+        self.kbSwitch.setAccessibleName("起草时参考资料库")
+        kb_row.addWidget(self.kbSwitch)
+        box.addLayout(kb_row)
+        self.kbDirEdit = LineEdit()
+        self.kbDirEdit.setPlaceholderText(r"我的知识库目录，例如 C:\AI\goutou\知识库")
+        self.kbDirEdit.setAccessibleName("我的知识库目录")
+        box.addWidget(self.kbDirEdit)
+        user_kb_row = QHBoxLayout()
+        user_kb_row.addWidget(_label("检索我的知识库（.md / .txt）", 13), 1)
+        self.userKbSwitch = SwitchButton()
+        self.userKbSwitch.setOnText("开")
+        self.userKbSwitch.setOffText("关")
+        self.userKbSwitch.setAccessibleName("检索我的知识库")
+        user_kb_row.addWidget(self.userKbSwitch)
+        box.addLayout(user_kb_row)
+        box.addWidget(self._hint(
+            "把你自己的专业资料（健康、法律、行业资料…）按主题放成 .md 或 .txt 丢进这个目录，"
+            "每次回复按关键词检索最相关的 1~2 段注入。中文用二元组+IDF 打分，不需要联网或向量库。"))
+        box.addWidget(_label("Jwiki 知识库目录（填了就以它为准）", 13))
+        self.jwikiEdit = LineEdit()
+        self.jwikiEdit.setPlaceholderText(r"含 corpus.json 的 Jwiki 库，例如 C:\AI\goutou\vendor\jwiki-kb")
+        self.jwikiEdit.setAccessibleName("Jwiki 知识库目录")
+        box.addWidget(self.jwikiEdit)
+        jw_row = QHBoxLayout()
+        jw_row.addWidget(_label("用 Jwiki 检索（BM25 + 拒答）", 13), 1)
+        self.jwikiSwitch = SwitchButton()
+        self.jwikiSwitch.setOnText("开")
+        self.jwikiSwitch.setOffText("关")
+        self.jwikiSwitch.setAccessibleName("用 Jwiki 检索")
+        jw_row.addWidget(self.jwikiSwitch)
+        box.addLayout(jw_row)
+        box.addWidget(self._hint(
+            "Jwiki 按 BM25 + 主题词覆盖打分，命中够才注入，不够就拒答（不硬编）。"
+            "它跑不起来时（没装 Node / 路径不对）自动回退到上面的检索。"))
+
+        box.addWidget(_label("传文件（同时作为 MCP 工具对外开放）", 14))
+        up_row = QHBoxLayout()
+        up_row.addWidget(_label("启用传文件", 13), 1)
+        self.uploadSwitch = SwitchButton()
+        self.uploadSwitch.setOnText("开")
+        self.uploadSwitch.setOffText("关")
+        self.uploadSwitch.setAccessibleName("启用传文件")
+        up_row.addWidget(self.uploadSwitch)
+        box.addLayout(up_row)
+        self.uploadDirEdit = LineEdit()
+        self.uploadDirEdit.setPlaceholderText(r"目标目录，例如 C:\AI\goutou\上传")
+        self.uploadDirEdit.setAccessibleName("传文件目标目录")
+        box.addWidget(self.uploadDirEdit)
+        size_row = QHBoxLayout()
+        size_row.addWidget(_label("单文件上限（MB）", 13), 1)
+        self.uploadSizeEdit = LineEdit()
+        self.uploadSizeEdit.setPlaceholderText("50")
+        self.uploadSizeEdit.setFixedWidth(90)
+        self.uploadSizeEdit.setAccessibleName("单文件上限")
+        size_row.addWidget(self.uploadSizeEdit)
+        box.addLayout(size_row)
+        self.uploadExtEdit = LineEdit()
+        self.uploadExtEdit.setPlaceholderText("允许的扩展名，空格分隔；留空 = 任意类型")
+        self.uploadExtEdit.setAccessibleName("允许的扩展名")
+        box.addWidget(self.uploadExtEdit)
+        self.sendButton = PushButton("选一个文件发到微信…")
+        self.sendButton.setToolTip("真的发给微信当前会话；先归档到目标目录再发送")
+        self.sendButton.clicked.connect(self.choose_send)
+        box.addWidget(self.sendButton)
+        self.uploadButton = PushButton("选一个文件传过去…")
+        self.uploadButton.clicked.connect(self.choose_upload)
+        box.addWidget(self.uploadButton)
+        box.addWidget(self._hint(
+            "同名不覆盖，按「名字-时间戳.扩展名」新建。外部 MCP 客户端调 transfer_file "
+            "走的是同一条链路（mcp_server.py，stdio）。"))
+        box.addWidget(self._hint(
+            "仓库自带 44 篇（吵架 / 安慰 / 邀约 / 退出 / 接话…），按当前对话的意图挑一篇注入，约 1600 字。"
+            "挑中哪篇会写进日志；关掉可以省 token。"))
         body.addWidget(models)
         ocr = _Surface()
         ocr_box = QVBoxLayout(ocr)
@@ -801,6 +952,15 @@ class Overlay:
         group.modelBox.setText(model)
         group.status.setText("")
 
+    def _refresh_footer(self):
+        """底部那句话得跟「全自动发送」开关一致：开着就别再写「发送由你确认」。"""
+        note = getattr(self, "footerNote", None)
+        if note is None:  # 构造顺序：设置页先建，底部那行还没建出来
+            return
+        note.setText(
+            f"自动发送已开 · 分析后直接发出 · v{VERSION}" if settings.auto_send()
+            else f"仅填入输入框 · 发送由你确认 · v{VERSION}")
+
     def _load_settings(self):
         relationship = settings.relationship()
         index = next((i for i, (_, value) in enumerate(_RELATIONSHIPS) if value == relationship),
@@ -810,12 +970,17 @@ class Overlay:
         self.relEdit.setText(relationship if _RELATIONSHIPS[index][1] is None else "")
         self.relEdit.setVisible(_RELATIONSHIPS[index][1] is None)
         self.styleEdit.setText(settings.style())
+        self.personaEdit.setPlainText(settings.persona())
+        self.samplesEdit.setPlainText(settings.persona_samples())
         self.contextBox.setValue(settings.context())
         self.targetSwitch.setChecked(settings.reply_target())
         self.autoSwitch.setChecked(settings.auto_analyze())
+        self.sendSwitch.setChecked(settings.auto_send())
         self._set_group(self.jev, settings.jev_provider(), settings.jev_model())
         self.strategyProviderBox.setCurrentIndex(1 if settings.strategy_provider() == "deepseek" else 0)
         self.strategyModelEdit.setText(settings.strategy_model())
+        self.strategyBaseEdit.setText(settings.strategy_base_url())
+        self.strategyBaseEdit.setVisible(settings.strategy_provider() == "deepseek")
         self.strategyKeyEdit.clear()
         self.strategyKeyEdit.setPlaceholderText("已配置，留空保留" if settings.strategy_key() else
                                                 "DeepSeek 策略密钥；DeepSeek 回复可复用回复密钥")
@@ -828,9 +993,19 @@ class Overlay:
         self._set_group(self.draft, settings.draft_provider(), settings.draft_model())
         self.baseEdit.setText(settings.draft_base_url())
         self.thinkingSwitch.setChecked(settings.thinking())
+        self.kbSwitch.setChecked(settings.use_kb())
+        self.userKbSwitch.setChecked(settings.use_kb_user())
+        self.kbDirEdit.setText(settings.kb_dir())
+        self.jwikiSwitch.setChecked(settings.use_jwiki())
+        self.jwikiEdit.setText(settings.jwiki_kb())
+        self.uploadSwitch.setChecked(settings.upload_enabled())
+        self.uploadDirEdit.setText(settings.upload_dir())
+        self.uploadSizeEdit.setText(str(round(settings.upload_max_bytes() / 1048576, 2)))
+        self.uploadExtEdit.setText(" ".join(settings.upload_allowed_ext()))
         self.updateSwitch.setChecked(settings.check_update())
         self.set_debug_switch(settings.debug_view())  # 屏蔽信号地拨，别在加载时开关一遍窗口
         self._sync_model_fields()  # 上面屏蔽了信号，这里补一次
+        self._refresh_footer()
         title = self._shown or self._chat
         self.profileTitle.setText(f"当前会话：{title}" if title else "请先识别并选择会话")
         current = settings.profile_of(title)
@@ -907,10 +1082,23 @@ class Overlay:
                           draft_base_url_text=base,
                           reply_target_on=self.targetSwitch.isChecked(),
                           auto_analyze_on=self.autoSwitch.isChecked(),
+                          auto_send_on=self.sendSwitch.isChecked(),
                           style_text=self.styleEdit.text().strip(),
+                          persona_text=self.personaEdit.toPlainText().strip(),
+                          persona_samples_text=self.samplesEdit.toPlainText().strip(),
                           thinking_on=self.thinkingSwitch.isChecked(),
+                          use_kb_on=self.kbSwitch.isChecked(),
+                          use_kb_user_on=self.userKbSwitch.isChecked(),
+                          kb_dir_text=self.kbDirEdit.text().strip(),
+                          use_jwiki_on=self.jwikiSwitch.isChecked(),
+                          jwiki_kb_text=self.jwikiEdit.text().strip(),
+                          upload_enabled_on=self.uploadSwitch.isChecked(),
+                          upload_dir_text=self.uploadDirEdit.text().strip(),
+                          upload_max_mb=self._upload_mb(),
+                          upload_ext_text=self.uploadExtEdit.text().strip(),
                           strategy_provider_text=strategy_provider,
                           strategy_model_text=self.strategyModelEdit.text().strip(),
+                          strategy_base_url_text=self.strategyBaseEdit.text().strip(),
                           strategy_key_text=self.strategyKeyEdit.text().strip() or None,
                           ocr_provider_text=ocr_provider,
                           ocr_model_text=self.ocrModelEdit.text().strip(),
@@ -1270,7 +1458,7 @@ class Overlay:
         self.insightTitle.setText(f"对话参考 · 回复给 {reply_to}" if reply_to else "对话参考")
         answers = result.get("answers") or {}
         reading = result.get("goutou") or {}
-        self.summary.setText("军师建议 · " + reading.get("action", _choice(answers, "best_action")))
+        self.summary.setText("倍他么棒儿建议 · " + reading.get("action", _choice(answers, "best_action")))
         decision = result.get("strategy_decision") or {}
         if decision:
             weight = decision.get("confidence")
@@ -1307,9 +1495,89 @@ class Overlay:
             self.set_status("这轮建议不回复；先核对原文和边界。" if reading else
                             "未生成可用回复，请等待下一条新消息。", "warning" if reading else "error")
 
+    def open_persona_writer(self):
+        """用大白话描述自己 → 生成可直接用的风格和人格，再写回设置页的两个输入框。"""
+        if not self.on_compose:
+            self.set_status("生成设定要先配置起草模型", "warning")
+            return
+        from app.polish_ui import PersonaDialog
+        seed = " ".join(x for x in (self.styleEdit.text().strip(),
+                                    self.personaEdit.toPlainText().strip()) if x)
+        dialog = PersonaDialog(self.win, self.on_compose, on_apply=self._apply_composed,
+                               initial=seed)
+        dialog.exec()
+
+    def _apply_composed(self, persona, style, samples=""):
+        """把生成结果写进设置页的输入框；保存仍然由用户自己点。"""
+        if persona:
+            self.personaEdit.setPlainText(persona)
+        if style:
+            self.styleEdit.setText(style)
+        if samples:
+            self.samplesEdit.setPlainText(samples)
+        self._settings_feedback("已填入人格设定、说话风格和示例原话，记得点保存")
+
+    def _upload_mb(self):
+        """上限输入框 → 浮点 MB；填错就返回 None（save 时沿用旧值）。"""
+        import re as _re
+        raw = self.uploadSizeEdit.text().strip().replace("Ｍ", "M").lower().rstrip("mb ")
+        if not _re.fullmatch(r"\d+(\.\d+)?", raw or ""):
+            return None
+        return float(raw)
+
+    def choose_send(self):
+        """选文件 → 归档 + 通过微信发给当前会话。dry-run 不做，真发要用户自己点确认。"""
+        if not getattr(self, "on_send_file", None):
+            self._settings_feedback("微信发送未接线", "error")
+            return
+        path, _flt = QFileDialog.getOpenFileName(self.win, "选择要发到微信的文件")
+        if not path:
+            return
+        confirm = QMessageBox.question(
+            self.win, "确认发送",
+            f"将把文件发到微信当前打开的会话：\n{os.path.basename(path)}\n\n确定？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            outcome = self.on_send_file(path)
+        except Exception as exc:  # noqa: BLE001
+            code = getattr(exc, "code", type(exc).__name__)
+            self._settings_feedback(f"发送失败〔{code}〕{exc}", "error")
+            return
+        self._settings_feedback(
+            f"已发送 → {outcome.get('archived') or outcome.get('path')}", "success")
+
+    def choose_upload(self):
+        """选文件 → 走和 MCP 工具同一条传输链路 → 报告结果。"""
+        if not self.on_transfer:
+            self._settings_feedback("传文件未接线", "error")
+            return
+        path, _flt = QFileDialog.getOpenFileName(self.win, "选择要传的文件")
+        if not path:
+            return
+        try:
+            outcome = self.on_transfer(path)
+        except Exception as exc:  # noqa: BLE001 —— 失败必须让用户看见
+            code = getattr(exc, "code", type(exc).__name__)
+            self._settings_feedback(f"传文件失败〔{code}〕{exc}", "error")
+            return
+        self._settings_feedback(
+            f"已传输 → {outcome['target']}（{outcome['bytes']} 字节，sha256 {outcome['sha256'][:12]}…）",
+            "success")
+
+    def open_polish(self):
+        """打开润色窗口：处理的是用户自己打的草稿，和「更像我一点」不是一件事。"""
+        if not self.on_polish:
+            self.set_status("润色要先配置起草模型", "warning")
+            return
+        from app.polish_ui import PolishDialog
+        PolishDialog(self.win, self.on_polish, on_fill=self.on_fill).exec()
+
     def show_details(self, content, heading="详细分析"):
         dialog = QDialog(self.win)
-        dialog.setWindowTitle("狗头军师 · " + heading)
+        dialog.setWindowTitle("倍他么棒儿 · " + heading)
         dialog.resize(600, 650)
         layout = QVBoxLayout(dialog)
         layout.addWidget(_label(heading, 20, "#24382d", True))

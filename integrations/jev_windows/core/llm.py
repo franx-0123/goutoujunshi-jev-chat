@@ -50,12 +50,21 @@ def _openai(base_url, api_key, model, system, user_turns, temperature, max_token
     try:
         client = openai.OpenAI(base_url=base_url or None, api_key=api_key,
                                timeout=timeout, max_retries=2)
-        resp = client.chat.completions.create(
+        kw = dict(
             model=model,
             messages=[{"role": "system", "content": system}] + _turns(user_turns),
             temperature=temperature, max_tokens=max_tokens,
-            stream=False,  # DeepSeek 要显式关；别家无所谓
-            **({"extra_body": extra_body} if extra_body else {}))
+            stream=False)  # DeepSeek 要显式关；别家无所谓
+        try:
+            resp = client.chat.completions.create(
+                **kw, **({"extra_body": extra_body} if extra_body else {}))
+        except Exception as exc:
+            # 有的 OpenAI 兼容服务不认 thinking 这类额外字段，直接 400。
+            # 去掉再试一次；其它错误原样抛，别把真正的失败吞掉。
+            if extra_body and getattr(exc, "status_code", None) == 400:
+                resp = client.chat.completions.create(**kw)
+            else:
+                raise
     except Exception as exc:
         _fail(exc, "起草")
     return resp.choices[0].message.content or ""

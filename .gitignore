@@ -20,3 +20,6 @@ dist/
 
 # The raw research workspace is intentionally not part of the distributable skill.
 /恋爱知识库/
+integrations/jev_windows/auto_send.log
+integrations/jev_windows/transfer.log.jsonl
+integrations/jev_windows/send.log.jsonl

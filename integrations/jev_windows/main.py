@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """父进程：只管界面。截图 + OCR 在 app/worker.py 的子进程里跑，队列里收新消息 →
-冒出新的对方消息才调 engine → 悬浮窗给 3 条候选 → 人点「填入」。发送永远手动。静默期零调用。
+冒出新的对方消息才调 engine → 悬浮窗给 3 条候选 → 人点「填入」。
+默认发送永远手动；设置里显式打开「全自动发送」后，首选候选会自动填入并回车（仍逐条校验会话/窗口/冷却）。
 上下文、结果、聊天记录按应用和会话名分开存，切会话或应用时不混用。
 
     pip install rapidocr-onnxruntime numpy windows-capture PySide6-Fluent-Widgets
@@ -8,18 +9,24 @@
 """
 import ctypes
 import multiprocessing
+import os
 import queue
 import threading
+import time
 import traceback
 from collections import deque
 
 from app import profiles, settings, update, worker
 from app.capture import find_app_hwnd
-from app.fill import fill
+from app.fill import fill, send
 from app.overlay import Overlay
 from app.review import ReviewDialog
 from app.version import VERSION
 from core.engine import analyze
+from core.polish import polish
+from core.sendfile import SendFileError, send_file as wechat_send
+from core.transfer import TransferError, transfer
+from core.persona_writer import compose as compose_persona
 from core.experience import details as generate_details, explain as explain_candidate, rewrite as rewrite_candidates
 from core.transcript import merge_transcript, similar
 
@@ -29,7 +36,7 @@ from core.transcript import merge_transcript, similar
 # senders：这个群里发过言的人，去重、最近的排最前；target：用户挑的回复对象（None = 跟着最近那个走）
 chats = {}
 state = {"area": None, "busy": False, "rerun": None, "hwnd": None, "chat": "", "reviewing": False,
-         "app": None, "worker_stop": None, "epoch": 0}
+         "app": None, "worker_stop": None, "epoch": 0, "arm_at": 0.0}
 capture_on = debug_on = None  # 采集开关/调试开关；由 spawn_worker 每次重启时换新，见那里的注释
 results = queue.Queue()
 extras = queue.Queue()
@@ -77,6 +84,153 @@ def fill_reply(text):
         if target:
             text = f"@{target} " + text  # 纯文本，不认成真正的 @，只是让群里看得出在跟谁说
     fill(state["hwnd"], state["area"], text, app)
+
+
+AUTO_SEND_COOLDOWN = 8  # 秒；只用来压掉同一批消息的重复触发。原来是 45 秒，结果对方紧接着
+                        # 追问一句就被吞掉不回了（日志里能看到「同一会话 45 秒内只发一次」）
+_last_send = {"title": "", "at": 0.0}
+_AUTO_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auto_send.log")
+
+
+def _auto_log(line):
+    """自动发送每一步都落一份文件日志：这条路没有人工确认，出问题必须能事后查。"""
+    ov.log(line)
+    try:
+        with open(_AUTO_LOG_PATH, "a", encoding="utf-8") as handle:
+            handle.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
+    except Exception:
+        pass
+
+
+def auto_send_best(title, result):
+    """全自动发送：填首选候选 → 400ms 后重新校验 → 回车。
+
+    默认关（settings.auto_send）。任何一步不满足就停在「已填入」，不按回车。
+    """
+    if not settings.auto_send():
+        return
+    cands = result.get("candidates") or []
+    if not cands:
+        _auto_log("[自动发送跳过] 这一轮没有可用候选（起草失败或全被过滤）")
+        return
+    index = result.get("best_index")
+    index = index if isinstance(index, int) and 0 <= index < len(cands) else 0
+    text = str(cands[index]).strip()
+    if not text:
+        _auto_log("[自动发送跳过] 首选候选是空的")
+        return
+    if _last_send["title"] == title and time.time() - _last_send["at"] < AUTO_SEND_COOLDOWN:
+        _auto_log(f"[自动发送跳过] 同一会话 {AUTO_SEND_COOLDOWN} 秒内只发一次")
+        return
+    # 最小化/隐藏时最后一次采集到的消息区坐标已经失效，点下去会落到窗口外（实测报
+    # 「输入坐标不在微信窗口内」）。这种情况直接跳过，不做无根据的点击。
+    hwnd = state["hwnd"]
+    user32 = ctypes.windll.user32
+    if hwnd is None or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        _auto_log("[自动发送跳过] 微信窗口不可见或已最小化，坐标会失效")
+        return
+    try:
+        fill_reply(text)  # 内部已校验 hwnd / area / 会话未切换 / 窗口未变化
+    except Exception as exc:
+        detail = str(exc)
+        if "输入坐标不在" in detail:
+            # 消息区坐标是按上一次采集时的窗口尺寸算的；微信被拉伸/最大化过就会落到窗口外。
+            # 自愈：让采集重新报一次消息区，2.5 秒后重试一次（重试只填一次，不会重复粘贴）。
+            if not state.get("area_retry"):
+                state["area_retry"] = True
+                _auto_log("[自动发送] 消息区坐标过期，重新识别后重试一次")
+                on_toggle_capture(True)
+                ov.after(2500, lambda: _retry_send(title, text))
+                return
+            state["area_retry"] = False
+            _auto_log("[自动发送跳过] 消息区坐标仍过期，点一下「采集」重新识别")
+            ov.set_status("微信窗口大小变了，点一下「采集」重新识别后再回复", "warning")
+            return
+        ov.set_status("自动发送停在填入前，请手动确认。", "error")
+        _auto_log(f"[自动发送失败] {type(exc).__name__}: {exc}")
+        return
+    ov.after(400, lambda: _auto_press(title, text))
+
+
+def _retry_send(title, text):
+    """坐标过期、重新识别之后的重试。只重试一次，失败就交回人工。"""
+    state["area_retry"] = False
+    try:
+        fill_reply(text)
+    except Exception as exc:
+        _auto_log(f"[自动发送取消] 重试仍失败：{type(exc).__name__}: {exc}")
+        ov.set_status("微信窗口大小变了，点一下「采集」重新识别后再回复", "warning")
+        return
+    ov.after(400, lambda: _auto_press(title, text))
+
+
+def _auto_press(title, text):
+    """填完 400ms 后按回车。这 400ms 里会话可能被切走，所以整段再校验一遍。"""
+    try:
+        if not settings.auto_send():
+            raise RuntimeError("自动发送已关")
+        if not state["chat"] or state["chat"] != title or ov.current_chat() != title:
+            raise RuntimeError("会话已切换")
+        app = state["app"] or settings.target_app()
+        if state["hwnd"] is None or find_app_hwnd(app) != state["hwnd"]:
+            raise RuntimeError("目标窗口已变化")
+        send(state["hwnd"])
+    except Exception as exc:
+        ov.set_status("已填入但没按回车，请手动确认后发送。", "warning")
+        _auto_log(f"[自动发送取消] {type(exc).__name__}: {exc}")
+        return
+    _last_send.update(title=title, at=time.time())
+    ov.set_status("已自动发送", "success")
+    _auto_log(f"[自动发送] {text}")
+
+
+def transfer_file(source_path):
+    """界面「传一个文件」→ 和 MCP 工具 transfer_file 走同一条链路。"""
+    if not settings.upload_enabled():
+        raise TransferError("disabled", "传文件功能未启用：先在设置里打开「启用传文件」")
+    return transfer(source_path,
+                    target_dir=settings.upload_dir(),
+                    max_bytes=settings.upload_max_bytes(),
+                    allowed_ext=settings.upload_allowed_ext())
+
+
+def send_file_to_wechat(source_path):
+    """界面「发到微信」→ 先归档再发送。和 MCP 的 send_file 是同一条链路。"""
+    if not settings.wechat_send_enabled():
+        raise TransferError("disabled", "微信发送未启用：先在设置里打开")
+    archived = transfer(source_path, target_dir=settings.upload_dir(),
+                        max_bytes=settings.upload_max_bytes(),
+                        allowed_ext=settings.upload_allowed_ext())
+    try:
+        outcome = wechat_send(archived["target"],
+                              button_x=settings.wechat_file_button_x(),
+                              button_y_offset=settings.wechat_file_button_y_offset(),
+                              max_bytes=settings.upload_max_bytes())
+    except SendFileError as exc:
+        raise TransferError(exc.code, f"{exc.message}（已归档：{archived['target']}）") from exc
+    return {"ok": True, "sent": outcome.get("sent"), "archived": archived["target"],
+            "bytes": archived["bytes"], "sha256": archived["sha256"]}
+
+
+def polish_text(text):
+    """润色用户自己打的草稿。阻塞调用——PolishDialog 会把它放到后台线程里跑。"""
+    settings.llm_key()
+    settings.strategy_key()
+    return polish(text,
+                  provider=settings.draft_provider(), model=settings.draft_model(),
+                  key=settings.llm_key(), base_url=settings.draft_base_url() or None,
+                  relationship=settings.relationship(), style=settings.style(),
+                  persona=settings.persona(), timeout=45)
+
+
+def compose_text(text):
+    """口语描述 → {"persona","style"}。阻塞调用，由 PersonaDialog 放后台线程跑。"""
+    settings.llm_key()
+    settings.strategy_key()
+    return compose_persona(text,
+                           provider=settings.draft_provider(), model=settings.draft_model(),
+                           key=settings.llm_key(), base_url=settings.draft_base_url() or None,
+                           relationship=settings.relationship())
 
 
 def spawn_worker(active=True):
@@ -205,16 +359,28 @@ def on_settings_saved():
 def analyze_bg(msgs, title, revision, reply_to=None, epoch=None, relationship=None):
     """后台线程只跑网络调用，结果丢队列；UI 只在主线程的 tick 里动（Qt 不能跨线程碰）。"""
     try:
+        # core/ 只认 os.environ；key 存在 HKCU\Environment，先经 settings 注进进程环境，
+        # 否则“启动后没打开过设置页就直接分析”会报 key 未设置。
+        settings.llm_key(); settings.strategy_key(); settings.ocr_key()
         result = analyze(msgs, relationship, context=settings.context(),
                                    model=settings.draft_model() or None,
                                    provider=settings.draft_provider(),
                                    base_url=settings.draft_base_url() or None,
                                    reply_to=reply_to, style=settings.style(),
+                                   persona=settings.persona(),
+                                   persona_samples=settings.persona_samples(),
+                                   use_kb=settings.use_kb(),
+                                   kb_dir=settings.kb_dir(),
+                                   use_kb_user=settings.use_kb_user(),
+                                   jwiki_kb=settings.jwiki_kb(),
+                                   jwiki_tool=settings.jwiki_tool(),
+                                   use_jwiki=settings.use_jwiki(),
                                    thinking=settings.thinking(),
                                    jev_provider=settings.jev_provider(),
                                    jev_model=settings.jev_model() or None,
                                    strategy_provider=settings.strategy_provider(),
                                    strategy_model=settings.strategy_model(),
+                                   strategy_base_url=settings.strategy_base_url(),
                                    strategy_key=settings.strategy_key())
         result["reviewed_messages"] = msgs
         results.put(("ok", result, title, revision, epoch))
@@ -235,18 +401,25 @@ def start_analyze(title, msgs):
     state["reviewing"] = True
     epoch, app = state["epoch"], state["app"]
     revision_of = lambda: chat_of(title, app)["rev"]
+    auto = settings.auto_send()  # 全自动发送：跳过核对弹窗，直接用 OCR 原文
     try:
-        dialog = ReviewDialog(title, msgs, ov.win,
-                              history_of=lambda: list(chat_of(title, app)["history"]),
-                              revision_of=revision_of)
-        if not dialog.exec():
-            ov.set_status("已取消本轮分析")
-            return
-        if (epoch != state["epoch"] or dialog.reviewed_revision != revision_of()
-                or state["chat"] != title):
-            ov.set_status("会话内容已变化，请重新核对后分析", "warning")
-            return
-        msgs = dialog.messages
+        if auto:
+            _auto_log("[自动发送] 跳过原文核对，直接采用 OCR 结果")
+            if epoch != state["epoch"] or state["chat"] != title:
+                ov.set_status("会话内容已变化，跳过本轮", "warning")
+                return
+        else:
+            dialog = ReviewDialog(title, msgs, ov.win,
+                                  history_of=lambda: list(chat_of(title, app)["history"]),
+                                  revision_of=revision_of)
+            if not dialog.exec():
+                ov.set_status("已取消本轮分析")
+                return
+            if (epoch != state["epoch"] or dialog.reviewed_revision != revision_of()
+                    or state["chat"] != title):
+                ov.set_status("会话内容已变化，请重新核对后分析", "warning")
+                return
+            msgs = dialog.messages
     finally:
         state["reviewing"] = False
     if not settings.has_strategy_key():
@@ -367,6 +540,7 @@ def drain():
             direction = msg[4] if len(msg) > 4 else "older"
             state["area"] = area
             state["chat"] = title
+            state["arm_at"] = time.time()  # 刚接管会话：接下来几秒读到的都可能是旧消息重扫
             ov.set_chat(title)  # 点采集立刻显示当前会话，不等下一条消息
             chat = chat_of(title)
             old = list(chat["history"])
@@ -406,7 +580,11 @@ def drain():
         ov.set_targets(title, chat["senders"], target_of(title))  # 显不显示这一行由悬浮窗按开关决定
         if new[-1][0] == "her":  # 只有对方最新说话才值得分析
             msgs = list(chat["history"])
-            if not settings.auto_analyze():
+            if time.time() - float(state.get("arm_at") or 0) < 3:
+                # 刚接管/重扫完的 3 秒内不上自动链路：那多半是旧消息被 OCR 重扫成了"新消息"，
+                # 自动回一句等于替几十年前的消息补回复。人工点分析不受影响。
+                ov.set_status("已接管会话，等待对方真正的新消息")
+            elif not (settings.auto_analyze() or settings.auto_send()):  # 全自动发送本身就意味着自动分析
                 ov.set_status("已读取新消息，点“核对原文并分析”")
             elif state["busy"]:
                 state["rerun"] = (title, msgs)
@@ -457,15 +635,21 @@ def tick():
                 start_analyze(t, msgs)
                 continue
             if revision != chat_of(title)["rev"]:  # 这个会话后来又说话了，这份结果过期了
+                _auto_log("[自动发送跳过] 结果过期（分析期间对方又发了新消息）")
                 ov.set_busy(False)
                 continue
             if kind == "ok":
                 chat_of(title)["result"] = r  # 先存着；正看着这个会话才立刻贴上去
                 if title == ov.current_chat():
                     ov.show(r)
+                    if r.get("kb"):
+                        _auto_log(f"[知识库] 本轮参考：{os.path.basename(r['kb'])}")
+                    auto_send_best(title, r)  # 开关关着时这里立刻 return
                 else:
+                    _auto_log(f"[自动发送跳过] 结果不属于当前会话（{title}）")
                     ov.set_busy(False)
             else:
+                _auto_log(f"[分析失败] {str(r)[:160]}")
                 ov.set_busy(False)
                 ov.set_status("生成失败，请检查网络和服务设置；新消息到来后会重试。", "error")
                 ov.log(r)
@@ -485,6 +669,10 @@ if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本�
                  on_rewrite=lambda: _on_extra("rewrite"),
                  on_settings_saved=on_settings_saved,
                  on_explain=lambda index: _on_extra("explain", index),
+                 on_polish=polish_text,
+                 on_compose=compose_text,
+                 on_transfer=transfer_file,
+                 on_send_file=send_file_to_wechat,
                  result_of=lambda t: chat_of(t).get("result"))
     child = dbg = None
     state["app"] = settings.target_app()

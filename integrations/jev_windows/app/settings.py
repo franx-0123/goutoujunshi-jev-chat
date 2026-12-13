@@ -56,6 +56,81 @@ def style() -> str:
     """用户自己描述的说话风格（可选，自由文本），只喂给起草模型。默认空 = 只照着最近的消息模仿。"""
     return str(_read("style") or "")
 
+def persona() -> str:
+    """自定义人格设定（可选，自由文本），追加进起草的系统提示词。默认空 = 用内置提示词。"""
+    return str(_read("persona") or "")
+
+def persona_samples() -> str:
+    """示例原话（一行一句），当作「我平时是这么说话的」样本喂给起草模型。"""
+    return str(_read("persona_samples") or "")
+
+def use_kb() -> bool:
+    """起草时是否参考仓库自带的知识库（44 篇参考资料，按意图挑一篇）。默认开。"""
+    return bool(_read("use_kb", True))
+
+def use_kb_user() -> bool:
+    """起草时是否检索「我的知识库」目录（用户自己放的专业资料）。默认开。"""
+    return bool(_read("use_kb_user", True))
+
+def upload_enabled() -> bool:
+    """「传文件」总开关。默认关：关着时 MCP 工具与界面都拒绝，不影响现有链路。"""
+    return bool(_read("upload_enabled", False))
+
+def upload_dir() -> str:
+    """传文件的目标目录。"""
+    return str(_read("upload_dir") or r"C:\AI\goutou\上传")
+
+def upload_max_bytes() -> int:
+    """单文件大小上限（字节），默认 50MB。"""
+    try:
+        value = int(_read("upload_max_bytes", 52428800))
+    except (TypeError, ValueError):
+        return 52428800
+    return value if value > 0 else 52428800
+
+def upload_allowed_ext() -> list:
+    """允许的扩展名列表（含点）。空列表 = 任意类型，只受大小上限约束。"""
+    raw = _read("upload_allowed_ext", [])
+    if isinstance(raw, str):
+        raw = [x for x in raw.replace(",", " ").split() if x]
+    if not isinstance(raw, list):
+        return []
+    return [str(x) if str(x).startswith(".") else "." + str(x) for x in raw if str(x).strip()]
+
+def wechat_send_enabled() -> bool:
+    """是否允许通过微信把文件发给当前会话。默认关：这是会真的打扰到人的动作。"""
+    return bool(_read("wechat_send_enabled", False))
+
+def wechat_file_button_x() -> int:
+    """微信输入栏「文件」图标距窗口左边的像素。换版本或改缩放可能要调。"""
+    try:
+        return int(_read("wechat_file_button_x", 415))
+    except (TypeError, ValueError):
+        return 415
+
+def wechat_file_button_y_offset() -> int:
+    """「文件」图标距窗口底边的像素。"""
+    try:
+        return int(_read("wechat_file_button_y_offset", 54))
+    except (TypeError, ValueError):
+        return 54
+
+def use_jwiki() -> bool:
+    """检索是否走 Jwiki（配了库就以它为准：它说不够答就不注入）。"""
+    return bool(_read("use_jwiki", True))
+
+def jwiki_kb() -> str:
+    """Jwiki 知识库目录（含 corpus.json）。留空 = 不走 Jwiki。"""
+    return str(_read("jwiki_kb") or "")
+
+def jwiki_tool() -> str:
+    """jwiki.mjs 的路径。"""
+    return str(_read("jwiki_tool") or r"C:\AI\goutou\vendor\Jwiki\tools\jwiki\jwiki.mjs")
+
+def kb_dir() -> str:
+    """「我的知识库」目录；放 .md / .txt 进去就按关键词检索。"""
+    return str(_read("kb_dir") or r"C:\AI\goutou\知识库")
+
 def profile_of(title: str) -> dict:
     """Opt-in per-conversation context; never stores a transcript."""
     data = _read("app_profiles", {})
@@ -109,6 +184,10 @@ def strategy_provider() -> str:
 def strategy_model() -> str:
     return str(_read("strategy_model") or "deepseek-flash")
 
+def strategy_base_url() -> str:
+    """判断/排序的 OpenAI 兼容地址；空 = DeepSeek 官网（api.deepseek.com）。"""
+    return str(_read("strategy_base_url") or "")
+
 def strategy_key() -> str:
     return _get_key(DEEPSEEK_STRATEGY_ENV) or (llm_key() if draft_provider() == "deepseek" else "")
 
@@ -141,6 +220,10 @@ def reply_target() -> bool:
 
 def auto_analyze() -> bool:
     return bool(_read("auto_analyze", False))
+
+def auto_send() -> bool:
+    """全自动发送：分析完直接把首选候选填进去并回车。默认关——开了就没有人工确认这一步。"""
+    return bool(_read("auto_send", False))
 
 def ocr_provider() -> str:
     value = _read("ocr_provider", "local")
@@ -219,10 +302,19 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
          jev_model_text: str | None = None, draft_provider_text: str | None = None,
          llm_key_text: str | None = None, draft_model_text: str | None = None,
          draft_base_url_text: str | None = None, reply_target_on: bool | None = None,
-         style_text: str | None = None, thinking_on: bool | None = None,
+         style_text: str | None = None, persona_text: str | None = None,
+         persona_samples_text: str | None = None, use_kb_on: bool | None = None,
+         use_kb_user_on: bool | None = None, kb_dir_text: str | None = None,
+         wechat_send_on: bool | None = None,
+         upload_enabled_on: bool | None = None, upload_dir_text: str | None = None,
+         upload_max_mb: float | None = None, upload_ext_text: str | None = None,
+         use_jwiki_on: bool | None = None, jwiki_kb_text: str | None = None,
+         jwiki_tool_text: str | None = None,
+         thinking_on: bool | None = None,
          check_update_on: bool | None = None, debug_view_on: bool | None = None,
          strategy_provider_text: str | None = None, strategy_model_text: str | None = None,
-         strategy_key_text: str | None = None, auto_analyze_on: bool | None = None,
+         strategy_base_url_text: str | None = None, strategy_key_text: str | None = None,
+         auto_analyze_on: bool | None = None, auto_send_on: bool | None = None,
          ocr_provider_text: str | None = None, ocr_model_text: str | None = None,
          ocr_key_text: str | None = None, target_app_text: str | None = None) -> None:
     """每个参数为空/None = 保留当前值。两把 key 写进程环境 + HKCU\\Environment，不写任何文件。"""
@@ -243,15 +335,33 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
         "relationship": relationship_text or relationship(), "context": n,
         "target_app": target_app_text if target_app_text in profiles.TARGET_APPS else target_app(),
         "style": keep(style_text, "style"),
+        "persona": keep(persona_text, "persona"),
+        "persona_samples": keep(persona_samples_text, "persona_samples"),
+        "use_kb": flag(use_kb_on, use_kb),
+        "use_kb_user": flag(use_kb_user_on, use_kb_user),
+        "kb_dir": keep(kb_dir_text, "kb_dir"),
+        "wechat_send_enabled": flag(wechat_send_on, wechat_send_enabled),
+        "upload_enabled": flag(upload_enabled_on, upload_enabled),
+        "upload_dir": keep(upload_dir_text, "upload_dir"),
+        "upload_max_bytes": (int(float(upload_max_mb) * 1048576)
+                             if upload_max_mb and float(upload_max_mb) > 0
+                             else keep(None, "upload_max_bytes")),
+        "upload_allowed_ext": ([x.strip() for x in str(upload_ext_text).replace(",", " ").split() if x.strip()]
+                               if upload_ext_text is not None else keep(None, "upload_allowed_ext")),
+        "use_jwiki": flag(use_jwiki_on, use_jwiki),
+        "jwiki_kb": keep(jwiki_kb_text, "jwiki_kb"),
+        "jwiki_tool": keep(jwiki_tool_text, "jwiki_tool"),
         "jev_provider": jev, "jev_model": keep(jev_model_text, "jev_model"),
         "draft_provider": draft, "draft_model": keep(draft_model_text, "draft_model"),
         "draft_base_url": keep(draft_base_url_text, "draft_base_url"),
         "strategy_provider": strategy_provider_text if strategy_provider_text in ("jev", "deepseek") else strategy_provider(),
         "strategy_model": keep(strategy_model_text, "strategy_model"),
+        "strategy_base_url": keep(strategy_base_url_text, "strategy_base_url"),
         "ocr_provider": ocr_provider_text if ocr_provider_text in ("local", "deepseek", "openrouter") else ocr_provider(),
         "ocr_model": keep(ocr_model_text, "ocr_model"),
         "reply_target": flag(reply_target_on, reply_target),
         "auto_analyze": flag(auto_analyze_on, auto_analyze),
+        "auto_send": flag(auto_send_on, auto_send),
         "thinking": flag(thinking_on, thinking),
         "check_update": flag(check_update_on, check_update),
         "debug_view": flag(debug_view_on, debug_view),

@@ -49,7 +49,8 @@ DRAFT_PROVIDERS = {  # 第一个就是默认：DeepSeek 官网直连
     "siliconflow": _Draft("硅基流动", "openai", "https://api.siliconflow.cn/v1", "", _NONE),
     "anthropic": _Draft("Anthropic", "anthropic", "https://api.anthropic.com", "", _NONE),
     "gemini": _Draft("Google Gemini", "gemini", "", "", _NONE),
-    "custom_openai": _Draft("自定义 · OpenAI 兼容", "openai", "", "", _NONE),
+    "custom_openai": _Draft("自定义 · OpenAI 兼容", "openai", "", "",
+                            lambda on: {"thinking": {"type": "enabled" if on else "disabled"}}),
     "custom_anthropic": _Draft("自定义 · Anthropic 兼容", "anthropic", "", "", _NONE),
 }
 

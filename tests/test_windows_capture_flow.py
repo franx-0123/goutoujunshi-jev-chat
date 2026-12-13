@@ -30,7 +30,8 @@ def load_main():
     modules = {"app": app, "core": ModuleType("core"),
                "core.transcript": transcript}
     for name in ("app.capture", "app.fill", "app.overlay", "app.review", "app.version",
-                 "core.engine", "core.experience"):
+                 "core.engine", "core.experience", "core.polish", "core.persona_writer",
+                 "core.transfer", "core.sendfile"):
         modules[name] = Mock()
     spec = importlib.util.spec_from_file_location("_windows_capture_flow", ROOT / "main.py")
     module = importlib.util.module_from_spec(spec)
@@ -41,6 +42,7 @@ def load_main():
     module.ov.current_chat.return_value = "我是好人"
     module.settings.reply_target.return_value = False
     module.settings.auto_analyze.return_value = False
+    module.settings.auto_send.return_value = False  # 默认走核对弹窗这条老路
     module.find_app_hwnd.return_value = 100
     return module
 

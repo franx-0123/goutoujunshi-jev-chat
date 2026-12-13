@@ -55,7 +55,7 @@ class CandleCanvas(QWidget):
 class TrendWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("狗头军师 · 关系走势 K 线")
+        self.setWindowTitle("倍他么棒儿 · 关系走势 K 线")
         self.resize(780, 500)
         root = QVBoxLayout(self)
         heading = QLabel("关系走势 K 线")

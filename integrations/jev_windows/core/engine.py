@@ -5,18 +5,23 @@
 """
 from __future__ import annotations
 
+import os
+
 try:
     from .draft import draft_candidates
     from .jev_client import JevError, ask
     from .goutou import brief, explicit_boundary
     from .questions import JUDGE_QUESTIONS, build_rank_question, build_state, guidance_text
     from .deepseek_strategy import decide as deepseek_decide, rank as deepseek_rank
+    from . import jwiki, kb
 except ImportError:
     from draft import draft_candidates
     from jev_client import JevError, ask
     from goutou import brief, explicit_boundary
     from questions import JUDGE_QUESTIONS, build_rank_question, build_state, guidance_text
     from deepseek_strategy import decide as deepseek_decide, rank as deepseek_rank
+    import jwiki
+    import kb
 
 _REPLY_IDX = {"reply_a": 0, "reply_b": 1, "reply_c": 2}
 
@@ -27,12 +32,47 @@ def _add_usage(total: dict, one: dict | None) -> None:
         total[k] = total.get(k, 0) + v if isinstance(v, (int, float)) else v
 
 
+def _kb_text(messages: list, use_kb: bool, decision: dict | None = None,
+             kb_dir: str = "", use_kb_user: bool = True,
+             jwiki_kb: str = "", jwiki_tool: str = "", use_jwiki: bool = True) -> tuple:
+    """拼参考资料。Jwiki 配了就以它为准（它说不够答就不注入），没配或跑不起来才用旧的。"""
+    parts = [str(m[1]) for m in messages[-8:] if len(m) >= 2]
+    if decision:
+        parts += [str(decision.get("strategy") or ""), str(decision.get("intent") or "")]
+        parts += [str(x) for x in (decision.get("facts") or [])]
+    query = " ".join(parts)
+    if use_jwiki and jwiki_kb:
+        body, label, state = jwiki.block(jwiki_kb, query, tool_path=jwiki_tool or jwiki.DEFAULT_TOOL)
+        if state == "ok":
+            return label, body
+        if state == "refused":
+            # 库里有内容但不够答：这是它的判断，回退到别的检索等于把「拒答」当没发生
+            return "", ""
+    blocks, labels = [], []
+    if use_kb:
+        path, text, _hits = kb.lookup(query)
+        if text:
+            blocks.append(text)
+            labels.append(os.path.basename(path))
+    if use_kb_user and kb_dir:
+        user_text, hits = kb.user_block(query, kb_dir)
+        if user_text:
+            blocks.append(user_text)
+            labels.append("我的知识库(" + ",".join(name for name, _s in hits) + ")")
+    if not blocks:
+        return "", ""
+    return " + ".join(labels), "\n\n".join(blocks)
+
+
 def analyze(messages: list, relationship: str, model: str | None = None,
             timeout: float = 30, context: int = 10, provider: str = "deepseek",
             base_url: str | None = None, reply_to: str | None = None, style: str = "",
             thinking: bool = False, jev_provider: str = "openrouter",
             jev_model: str | None = None, strategy_provider: str = "jev",
-            strategy_model: str = "deepseek-flash", strategy_key: str = "") -> dict:
+            strategy_model: str = "deepseek-flash", strategy_key: str = "",
+            strategy_base_url: str = "", persona: str = "", persona_samples: str = "",
+            use_kb: bool = True, kb_dir: str = "", use_kb_user: bool = True,
+            jwiki_kb: str = "", jwiki_tool: str = "", use_jwiki: bool = True) -> dict:
     """messages: [(from, text)] from ∈ {her, me}，最新一条在最后；
     群聊里可以带第三项 name（说这句话的人），单聊不带。
     context: 起草和判断各看最近多少条消息（用户设置里的「参考上下文」）。
@@ -41,6 +81,8 @@ def analyze(messages: list, relationship: str, model: str | None = None,
     reply_to: 群聊里指定回复给谁；None = 正常回复。
     style: 用户自己描述的说话风格，只影响起草。
     thinking: 起草时是否开思考模式，只影响起草，默认关。
+    strategy_base_url: 判断/排序的 OpenAI 兼容地址；空 = DeepSeek 官网。
+    persona: 自定义人格设定，只影响起草（追加进系统提示词）。
     model / jev_model = None 用该来源的默认模型。
 
     返回 {candidates, best_index, best_reply, scores, answers, usage, reply_to}。
@@ -58,16 +100,20 @@ def analyze(messages: list, relationship: str, model: str | None = None,
                 "goutou": reading}
     if strategy_provider == "deepseek":
         decision = deepseek_decide(messages[-context:], relationship, strategy_model,
-                                   strategy_key, timeout=timeout)
+                                   strategy_key, timeout=timeout, base_url=strategy_base_url)
+        kb_path, kb_text = _kb_text(messages, use_kb, decision, kb_dir, use_kb_user,
+                                    jwiki_kb, jwiki_tool, use_jwiki)
         guidance = (f"独立策略判断：{decision['strategy']}。可能的意图：{decision['intent']}。"
                     "已知事实：" + "；".join(decision["facts"]) + "。关键未知：" +
                     "；".join(decision["unknowns"]))
         candidates = draft_candidates(messages, relationship, provider=provider, model=model,
                                       base_url=base_url, timeout=timeout, keep=context,
                                       reply_to=reply_to, style=style, thinking=thinking,
-                                      guidance=guidance)
+                                      guidance=guidance, persona=persona, persona_samples=persona_samples,
+                                      kb=kb_text)
         scores = deepseek_rank(messages[-context:], relationship, decision["strategy"],
-                               candidates, strategy_model, strategy_key, timeout=timeout)
+                               candidates, strategy_model, strategy_key, timeout=timeout,
+                               base_url=strategy_base_url)
         best_index = max(range(len(scores)), key=lambda i: scores[i]) if scores else (
             0 if candidates else None)
         reading = {
@@ -82,7 +128,7 @@ def analyze(messages: list, relationship: str, model: str | None = None,
         return {"candidates": candidates, "best_index": best_index,
                 "best_reply": candidates[best_index] if best_index is not None else None,
                 "scores": scores, "answers": {}, "usage": {}, "reply_to": reply_to,
-                "goutou": reading, "strategy_decision": decision}
+                "goutou": reading, "strategy_decision": decision, "kb": kb_path}
     usage: dict = {}
     answers: dict = {}
     judged = False
@@ -94,15 +140,18 @@ def analyze(messages: list, relationship: str, model: str | None = None,
         raise JevError("Jev 判断结果不完整，已停止生成回复；请重试")
     _add_usage(usage, first.get("usage"))
     judged = True
+    kb_path, kb_text = _kb_text(messages, use_kb, None, kb_dir, use_kb_user,
+                                    jwiki_kb, jwiki_tool, use_jwiki)
 
     candidates = draft_candidates(messages, relationship, provider=provider, model=model,
                                   base_url=base_url, timeout=timeout, keep=context,
                                   reply_to=reply_to, style=style, thinking=thinking,
-                                  guidance=guidance_text(answers) if judged else None)
+                                  guidance=guidance_text(answers) if judged else None,
+                                  persona=persona, persona_samples=persona_samples, kb=kb_text)
     if not candidates:
         return {"candidates": [], "best_index": None, "best_reply": None,
                 "scores": [], "answers": answers, "usage": usage,
-                "reply_to": reply_to, "goutou": brief(messages, answers)}
+                "reply_to": reply_to, "goutou": brief(messages, answers), "kb": kb_path}
 
     questions = {} if judged else dict(JUDGE_QUESTIONS)
     if len(candidates) >= 2:  # 起草只给了 1 条就没什么可排的，判断题照问

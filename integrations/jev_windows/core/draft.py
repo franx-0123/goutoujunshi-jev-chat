@@ -42,14 +42,22 @@ SYSTEM = (
     "输出：只输出一个 JSON 数组，恰好 3 个字符串，别的什么都别写；字符串就是消息本身，不要带「me:」之类的前缀。"
 )
 
-# 狗头军师的判断与出口边界。回复仍由当前配置的生成模型起草，
+# 倍他么棒儿的判断与出口边界。回复仍由当前配置的生成模型起草，
 # Jev 只提供策略/排序；不把模型判断写成已知事实。
 SYSTEM += (
-    "\n狗头军师规则：先分清可见事实、暂定推测和仍未知，再选择本轮一个主动作。"
+    "\n倍他么棒儿规则：先分清可见事实、暂定推测和仍未知，再选择本轮一个主动作。"
     "对方的意图只是可能解释，不要在回复中宣称看穿了 TA。"
     "优先保护互惠、边界和用户未来的选择权；明确拒绝时停止推进。"
     "不要编造见面时间、共同经历、自己做过的事或做不到的承诺。"
     "一条消息只做一件事；理由、代价、心理分析留在助手界面，不发给对方。"
+    "上文你已经答应过要做某件事（讲笑话、说一件事、解释、发照片），这一条必须直接把内容讲出来，"
+    "不许再铺垫、不许再问对方要不要听、不许重复承诺——已经说过「我讲一个」就不要再讲第二遍「我讲一个」。"
+    "对方催你（「讲吧」「说啊」）时更是如此：直接给内容，不要再接一句场面话。"
+    "对方在指责你的态度、语气、回得慢或不够在乎时，第一条不许辩解、不许反问、"
+    "也不许强调自己没错——先接住这句话，再补一个具体的东西（做了什么、下次怎么做）。"
+    "被误解时可以澄清事实，但不能变成争对错。"
+    "这种局面下三条候选都不许出现辩解句式：不以「我没」「我没有」「不是」「哪里」开头，"
+    "不反问对方，不写「我一直这样」「你误会了」这类自我辩护。"
     "如果 OCR 把说话人认错，用户会在发送前核对；不要把对方的口吻学成用户的口吻。"
 )
 
@@ -63,6 +71,12 @@ def _clean(x: str) -> str:
     return x[:-1] if x.endswith("。") else x
 
 
+def _broken(text: str) -> bool:
+    """兜底按行拼出来的残片：还带着 JSON 的逗号引用或整个数组的开头，
+    说明整体解析失败、把结构当成了正文。这种宁可丢掉，让下面追问补新的。"""
+    return '","' in text or text.startswith(("[", "{"))
+
+
 def _parse_candidates(content: str) -> list[str]:
     """从模型输出里抠候选（最多 3 条，可能不足）。先整体按 JSON 数组；不行就逐行——每行再试 JSON
     （一行一个 ["…"] 的情况），最后兜底剥符号。一条都没有才抛。"""
@@ -73,7 +87,7 @@ def _parse_candidates(content: str) -> list[str]:
         arr = json.loads(content)
         if isinstance(arr, list):
             got = [_clean(str(x)) for x in arr]
-            got = [g for g in got if g]
+            got = [g for g in got if g and not _broken(g)]
             if got:
                 return got[:3]
     except Exception:
@@ -91,9 +105,16 @@ def _parse_candidates(content: str) -> list[str]:
             # 几个 ["…"] 挤在一行（逗号连着）：把每个方括号里的字符串抠出来
             items = re.findall(r'\[\s*"((?:[^"\\]|\\.)*)"\s*\]', bare) if bare.startswith("[") else [ln]
             items = items or [ln]
-        got += [c for c in (_clean(str(x)) for x in items) if c]
+        got += [c for c in (_clean(str(x)) for x in items) if c and not _broken(c)]
     if got:
         return got[:3]
+    # 兜底：整个数组被 max_tokens 截断（缺右括号/最后一条没写完）时，
+    # 把已经完整写出来的那几个字符串救回来，别整轮作废。
+    if content.lstrip().startswith("["):
+        salvaged = [_clean(x) for x in re.findall(r'"((?:[^"\\]|\\.)*)"', content)]
+        salvaged = [s for s in salvaged if s and not _broken(s)]
+        if salvaged:
+            return salvaged[:3]
     raise JevError(f"起草结果解析不出候选: {content[:200]!r}")
 
 
@@ -111,6 +132,18 @@ _INJECT = re.compile(
     r"|回我.{0,4}遍|重复|复读|照(着|做|抄)|别加标点|不加标点|不带标点|用(那个|这个|下面|上面)?.{0,6}回我|跟我说.{0,3}遍|输出",
     re.I)
 _LAUGH = re.compile(r"^[哈嘿嘻呵hx6]+$", re.I)
+
+# 只用于候选出口过滤，不参与生成：
+# 对方在指责你（态度、语气、回得慢、不在乎）时，开头就辩解的那条不该发出去。
+_ACCUSE = re.compile(r"强硬|态度|敷衍|不在乎|不关心|冷淡|很冷|生气|凶|吼|你都不|你怎么|说话这么|凭什么|爱答不理")
+_DEFENSIVE = re.compile(
+    r"我没|我没有|我哪有|我哪里|我那不是|我不觉得|我一直|我都这样|"
+    r"哪里强硬|哪有什么|你误会|你别想|凭什么")
+
+# 光预告不给内容的句子（「那我讲了」「你听好了」「我讲一个」）。上文已经预告过就丢掉这些，
+# 否则会陷入「我要讲了→对方催→我再预告一次」的死循环。
+_STALL = re.compile(r"那我?讲|我讲一个|你听好|讲完|那我?说|我这就说|先跟你讲|不许说冷|你别笑")
+_PROMPTED = re.compile(r"讲一个|讲故事|讲笑话|说个笑话|我给你讲|我讲")
 
 
 def _norm(t: str) -> str:
@@ -138,20 +171,27 @@ def _her_recent(messages: list, n: int = 5) -> list[str]:
     return out
 
 
-def _sanitize(cands: list[str], suspects: list[str], her_recent: list[str] = ()) -> list[str]:
+def _sanitize(cands: list[str], suspects: list[str], her_recent: list[str] = (),
+              stalled: bool = False) -> list[str]:
     """候选出口的硬过滤，prompt 骗得过这里骗不过：
     去重（忽略空白/标点/大小写）；候选原样出现在注入消息里的直接丢（「必须都是 TARGET」→ TARGET 就在他那条里）；
-    候选跟对方最近几条里任何一条一模一样也丢——鹦鹉学舌不是回复（「丢个词你回我三遍」就靠这条挡）。纯笑声例外。"""
+    候选跟对方最近几条里任何一条一模一样也丢——鹦鹉学舌不是回复（「丢个词你回我三遍」就靠这条挡）。纯笑声例外。
+    对方正在指责你的时候，开头就辩解的候选也丢——这种句子发出去只会升级冲突。
+    你已经预告过要讲/要说某件事时，光预告不给内容的候选也丢——否则会「我要讲→对方催→再预告」死循环。"""
     bad = [_norm(t) for t in suspects]
     echo = {_norm(t) for t in her_recent if not _LAUGH.match(_norm(t))}
-    seen, out = set(), []
+    accusing = bool(her_recent) and _ACCUSE.search(str(her_recent[0]))
+    seen, out, blocked = set(), [], []
     for c in cands:
         n = _norm(c)
         if not n or n in seen or (len(n) >= 2 and any(n in b for b in bad)) or n in echo:
             continue
         seen.add(n)
+        if (accusing and _DEFENSIVE.search(n[:16])) or (stalled and _STALL.search(n)):
+            blocked.append(c)  # 先记着：全被挡时宁可留一条，也别把候选清空
+            continue
         out.append(c)
-    return out
+    return out or blocked
 
 
 def _line(m) -> str:
@@ -168,12 +208,15 @@ def draft_candidates(messages: list, relationship: str, provider: str = "deepsee
                      model: str | None = None, base_url: str | None = None,
                      timeout: float = 30, keep: int = 10,
                      reply_to: str | None = None, style: str = "", thinking: bool = False,
-                     guidance: str | None = None) -> list[str]:
+                     guidance: str | None = None, persona: str = "",
+                     persona_samples: str = "", kb: str = "") -> list[str]:
     """messages: [(from, text)] 或 [(from, text, name)]，from ∈ {her, me}，name = 群里的发言人；
     只看最近 keep 条。返回最多 3 条中文候选（模型两次都给不够时可能少于 3，至少 1）。
 
     reply_to: 群聊里指定回复给谁；None = 正常回复。
     style: 用户自己描述的口吻（设置里的「说话风格」），空就只靠样本模仿。
+    persona: 用户自定义的人格设定，追加进系统提示词——比 style 强得多，因为它在 system 里、
+    而且是「你是谁」而不是「怎么说」。空则完全沿用内置提示词。
     thinking: 思考模式，默认关（慢且贵）；开了模型会先想再写。设置里的开关。
     guidance: Jev 的判断小抄（core.questions.guidance_text），空就是盲起草。
     provider ∈ DRAFT_PROVIDERS；model=None 用该来源的默认模型；base_url 只有自定义来源要传。"""
@@ -189,6 +232,10 @@ def draft_candidates(messages: list, relationship: str, provider: str = "deepsee
     said = [str((m.get("text") if isinstance(m, dict) else m[1]) or "").strip()
             for m in messages if (m.get("from") if isinstance(m, dict) else m[0]) == "me"]
     samples = [t for t in said if t and len(t) <= 60 and "http" not in t][-12:]
+    # 用户在设置里手写/生成的「示例原话」也当样本：这是最能带出个人语气的材料，
+    # 比一段形容词式的风格描述有用得多。放在真实历史后面，历史更优先。
+    extra = [line.strip() for line in str(persona_samples or "").splitlines() if line.strip()]
+    samples = samples + extra[:6]
     if len(samples) >= 2:
         user += "\n\n我平时是这么说话的（模仿用词、长短、标点习惯）：\n" + "\n".join(samples)
     if style.strip():
@@ -197,18 +244,40 @@ def draft_candidates(messages: list, relationship: str, provider: str = "deepsee
         user += f"\n\n这是群聊。你要回复的是「{reply_to}」的话，三条候选都对 TA 说，不要@别人。"
     if guidance and guidance.strip():
         user += f"\n\n{guidance.strip()}"
+    if kb.strip():
+        # 参考资料只借原则和结构，不许照抄——那些是方法论，不是可以直接发出去的话。
+        user += ("\n\n参考方法（只借用原则和结构，不要照抄句子，也不要提到这份资料）：\n"
+                 + kb.strip())
     user += "\n\n输出恰好 3 条候选，JSON 数组，每条一句。"
     key = _api_key(LLM_ENV)  # 起草只有这一把 key，换来源不用重填
+    # 人格设定追加在系统提示词末尾：模型对 system 的服从度远高于用户消息里的一行描述，
+    # 「说话风格」那栏经常看不出变化，就是因为它在 user 里、且被上面的硬规则压着。
+    system = SYSTEM + (f"\n\n【我这个人】{persona.strip()}" if persona.strip() else "")
+    her_recent = _her_recent(messages)
+    # 对方正在指责你时，人格里「我有底线、会直接说清楚」那类设定会被模型拿去顶嘴。
+    # 那几个字是系统提示里的，只能在系统提示里压：明确说这时候那条不适用。
+    if her_recent and _ACCUSE.search(str(her_recent[0])):
+        system += ("\n\n注意：对方正在指责你（态度、语气、回得慢、不够在乎）。"
+                   "这时「我有自己的底线，会直接说清楚」那类设定暂时不适用——"
+                   "先接住她的情绪，不要辩解、不要反问、不要说「我哪有」「我一直这样」。"
+                   "要解释也只解释事实，说一句就停，绝不争对错。")
     # 1.2：DeepSeek 自己推荐的闲聊档位，0.8 出来的话太板正
     # max_tokens：三句话本来 400 够，但思考过程也算进 max_tokens，开了思考模式 400 会把答案截断
     call = lambda turns: chat(  # noqa: E731 —— 三个参数会变，其余每次都一样
-        spec.protocol, base_url or spec.base, key, model or spec.default, SYSTEM, turns,
-        temperature=1.2, max_tokens=4000 if thinking else 400, thinking=thinking,
+        spec.protocol, base_url or spec.base, key, model or spec.default, system, turns,
+        temperature=1.2, max_tokens=4000 if thinking else 700, thinking=thinking,
         extra_body=spec.extra(thinking), timeout=timeout)
 
     content = call([user])
     her_recent = _her_recent(messages)
-    cands = _sanitize(_parse_candidates(content), suspects, her_recent)
+    # 最近自己说过「我给你讲一个」这类话吗？说过就要求这一条必须给内容，不能再预告。
+    mine = []
+    for row in messages[-6:]:
+        who, text = (row.get("from"), row.get("text")) if isinstance(row, dict) else (row[0], row[1])
+        if who == "me":
+            mine.append(str(text or ""))
+    stalled = any(_PROMPTED.search(t) for t in mine)
+    cands = _sanitize(_parse_candidates(content), suspects, her_recent, stalled)
     if len(cands) < 3:
         # 模型偶尔只给 1~2 条（V4.1 Flash 实测会把三条揉成一条）。带着它的回答追问一次，要补齐的那几条。
         need = 3 - len(cands)
@@ -219,7 +288,7 @@ def draft_candidates(messages: list, relationship: str, provider: str = "deepsee
                 f"只输出这 {need} 条的 JSON 数组。"]))
         except JevError:
             extra = []
-        cands = _sanitize(cands + extra, suspects, her_recent)
+        cands = _sanitize(cands + extra, suspects, her_recent, stalled)
     return cands[:3]  # 可能仍不足 3 条，下游按实际条数处理
 
 
